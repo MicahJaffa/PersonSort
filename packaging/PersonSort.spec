@@ -24,11 +24,38 @@ hiddenimports = [
     "tkinter.filedialog",
 ]
 
-for pkg in ("easyocr", "ultralytics", "insightface"):
+for pkg in ("easyocr", "ultralytics", "insightface", "skimage", "lazy_loader", "imageio", "torchvision"):
     tmp_datas, tmp_bins, tmp_hidden = collect_all(pkg)
     datas.extend(tmp_datas)
     binaries.extend(tmp_bins)
     hiddenimports.extend(tmp_hidden)
+
+# insightface 2.1's frozen get_object() looks in <sys._MEIPASS>/objects/<name>.pkl
+# instead of insightface/data/objects/, so mirror the pickle objects directory there too.
+try:
+    import insightface as _insightface_pkg
+
+    _if_objects_dir = Path(_insightface_pkg.__file__).resolve().parent / "data" / "objects"
+    if _if_objects_dir.is_dir():
+        datas.append((str(_if_objects_dir), "objects"))
+except Exception:
+    pass
+
+# torchvision 0.29+ dynamically loads _C_stable.pyd (which registers torchvision::nms)
+# and its companion DLLs from its package root via torch.ops.load_library().
+try:
+    import torchvision as _torchvision_pkg
+
+    _tv_dir = Path(_torchvision_pkg.__file__).resolve().parent
+    _existing_bins = {(src, dest) for src, dest in binaries}
+    for _ext in ("*.pyd", "*.dll"):
+        for _bin_file in sorted(_tv_dir.glob(_ext)):
+            _entry = (str(_bin_file), "torchvision")
+            if _entry not in _existing_bins:
+                binaries.append(_entry)
+                _existing_bins.add(_entry)
+except Exception:
+    pass
 
 # Bundle .env (containing the public PKCE Dropbox App Key) if present so non-tech users
 # can click Connect Dropbox immediately without entering an App Key.
@@ -85,6 +112,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=["_C_stable.pyd", "image_stable.pyd"],
     name="PersonSort",
 )

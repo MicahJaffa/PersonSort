@@ -80,9 +80,10 @@ class BodyJerseyDetector:
             self._yolo = YOLO(str(model_path))
             logger.info("Loaded YOLO person detector (%s)", model_path)
         except Exception as exc:
-            logger.info(
+            logger.warning(
                 "YOLOv8 ('ultralytics') not available (%s); falling back to face-projected torso boxes.",
                 exc,
+                exc_info=True,
             )
             self._yolo = None
         return self._yolo
@@ -127,9 +128,10 @@ class BodyJerseyDetector:
                 )
             logger.info("Initialized EasyOCR for jersey number recognition (gpu=%s).", use_gpu)
         except Exception as exc:
-            logger.info(
+            logger.warning(
                 "EasyOCR ('easyocr') not available (%s); jersey OCR will be skipped until installed.",
                 exc,
+                exc_info=True,
             )
             self._ocr_reader = None
         return self._ocr_reader
@@ -145,7 +147,7 @@ class BodyJerseyDetector:
 
         img_h, img_w = image_bgr.shape[:2]
         # Only detect significant foreground people (filters out small background spectators in stands)
-        min_body_height = max(140, int(img_h * 0.14))
+        min_body_height = max(90, int(img_h * 0.10))
 
         person_boxes: list[BoundingBox] = []
         try:
@@ -236,20 +238,20 @@ class BodyJerseyDetector:
 
             combined.append(det)
 
-        # Only create no-face PlayerDetections for at most 3 prominent foreground players
+        # Only create no-face PlayerDetections for at most 5 prominent foreground players
         unlinked = [
             person_boxes[idx]
             for idx in range(len(person_boxes))
             if idx not in used_person_indices
         ]
-        min_unlinked_h = int(image_height * 0.18)
-        min_unlinked_area = int(image_width * image_height * 0.03)
+        min_unlinked_h = int(image_height * 0.14)
+        min_unlinked_area = int(image_width * image_height * 0.012)
         prominent_unlinked = [
             p for p in unlinked if p.height >= min_unlinked_h and p.area >= min_unlinked_area
         ]
         prominent_unlinked.sort(key=lambda b: b.area, reverse=True)
 
-        for pbox in prominent_unlinked[:3]:
+        for pbox in prominent_unlinked[:5]:
             combined.append(
                 PlayerDetection(
                     image_path=image_path,
@@ -302,8 +304,8 @@ class BodyJerseyDetector:
             return []
 
         scale = 1.0
-        if w < 180:
-            scale = min(2.0, max(1.0, 180.0 / float(w)))
+        if w < 260:
+            scale = min(2.5, max(1.0, 260.0 / float(w)))
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
             scaled_bgr = cv2.resize(torso_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -351,17 +353,17 @@ class BodyJerseyDetector:
 
         # Wrinkles, vertical stripes, and collar edges often produce false "1", "11", or "7"
         if cleaned_text in {"1", "11", "7"}:
-            if ocr_conf < 0.68:
+            if ocr_conf < 0.60:
                 return False
         else:
-            if ocr_conf < 0.45:
+            if ocr_conf < 0.38:
                 return False
 
-        if num_bbox.height < 12 or num_bbox.width < 5:
+        if num_bbox.height < 8 or num_bbox.width < 4:
             return False
 
         rel_h = num_bbox.height / float(max(1, torso_box.height))
-        if rel_h < 0.12 or rel_h > 0.82:
+        if rel_h < 0.09 or rel_h > 0.88:
             return False
 
         aspect = num_bbox.width / float(max(1, num_bbox.height))

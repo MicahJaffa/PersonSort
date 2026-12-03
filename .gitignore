@@ -397,3 +397,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# PersonSort runtime logs
+personsort.log
+personsort.log.*

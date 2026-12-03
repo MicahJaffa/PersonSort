@@ -27,6 +27,7 @@ else:
     USER_DATA_DIR = PROJECT_DIR
 
 MODELS_CACHE_DIR: Path = USER_DATA_DIR / ".models_cache"
+LOG_FILE_PATH: Path = USER_DATA_DIR / "personsort.log"
 DEFAULT_INPUT_DIR: Path = USER_DATA_DIR / "input_photos"
 DEFAULT_OUTPUT_DIR: Path = (
     Path.home() / "Pictures" / "PersonSort_Output"
@@ -74,7 +75,7 @@ def _load_dotenv_files() -> None:
 
 _load_dotenv_files()
 
-APP_VERSION: str = "1.0.3"
+APP_VERSION: str = "1.0.4"
 GITHUB_RELEASES_REPO: str = os.environ.get(
     "PERSONSORT_GITHUB_REPO", "MicahJaffa/PersonSort"
 ).strip()
@@ -145,7 +146,7 @@ class SortConfig:
     min_samples: int = 1             # 1 = create folder even for a single appearance; 2+ = group singletons
 
     # Output & Phase 2 features
-    save_crops: bool = True          # Save _reference_crop.jpg inside each player's folder
+    save_crops: bool = False         # Save _reference_crop.jpg inside each player's folder
     enable_jersey_ocr: bool = False  # Enable Milestone 6 full-body + jersey number detection
     use_gpu: bool = True             # Prefer GPU execution provider when available
     self_test: bool = False          # Run built-in end-to-end pipeline self-test
@@ -216,11 +217,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum photos required to form a cluster (1 = every player gets a folder).",
     )
     parser.add_argument(
+        "--save-crops",
+        action="store_true",
+        dest="save_crops",
+        default=False,
+        help="Save _reference_crop.jpg preview thumbnails inside each player folder.",
+    )
+    parser.add_argument(
         "--no-crops",
         action="store_false",
         dest="save_crops",
-        default=True,
-        help="Disable saving _reference_crop.jpg preview thumbnails in player folders.",
+        help="Disable saving _reference_crop.jpg preview thumbnails in player folders (default).",
     )
     parser.add_argument(
         "--enable-jersey",

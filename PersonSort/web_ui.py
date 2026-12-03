@@ -508,6 +508,44 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .header-ref-face.visible {
       display: block;
     }
+    .header-ref-face.dragover {
+      border-color: #60a5fa;
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35);
+    }
+    .header-ref-dropzone {
+      min-width: 150px;
+      height: 68px;
+      border-radius: 10px;
+      border: 2px dashed #475569;
+      background: #0f172a;
+      color: #94a3b8;
+      font-size: 0.76rem;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 6px 10px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: border-color 0.15s, background 0.15s, color 0.15s;
+    }
+    .header-ref-dropzone.visible {
+      display: flex;
+    }
+    .header-ref-dropzone:hover,
+    .header-ref-dropzone.dragover,
+    .folder-item.ref-drop-active {
+      border-color: var(--primary);
+      background: rgba(59, 130, 246, 0.16);
+      color: #bfdbfe;
+    }
+    .photo-card[draggable="true"] {
+      cursor: grab;
+    }
+    .photo-card.dragging {
+      opacity: 0.55;
+    }
     .folder-title-group h2 { font-size: 1.25rem; }
     .header-controls {
       display: flex;
@@ -805,6 +843,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
     .clickable-face-group:hover rect.face-box-stroke {
       stroke: #facc15;
+    }
+    .lightbox-stage.draw-ref-mode {
+      cursor: crosshair;
+      user-select: none;
+    }
+    .lightbox-stage.draw-ref-mode img {
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    .lightbox-stage.draw-ref-mode .clickable-face-group {
+      pointer-events: none;
+    }
+    .draw-ref-bar {
+      width: 100%;
+      max-width: 900px;
+      background: #0f172a;
+      border: 1px solid rgba(245, 158, 11, 0.55);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
     }
 
     /* Clicked Face Reference & Top 5-10 Matches Strip */
@@ -1185,7 +1248,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="folder-header">
           <div class="folder-title-group">
             <!-- Player Reference Face Thumbnail at the Top of Selected Folder -->
-            <img id="header-ref-face" class="header-ref-face" src="" alt="Folder Reference Face" />
+            <input type="file" id="folder-ref-file-input" accept=".jpg,.jpeg,.png,.webp,.bmp" style="display:none;" onchange="handleFolderRefFileInput(this.files)" />
+            <img id="header-ref-face" class="header-ref-face" src="" alt="Folder Reference Face"
+                 ondragover="handleRefDragOver(event, this)"
+                 ondragleave="this.classList.remove('dragover')"
+                 ondrop="handleRefDrop(event, currentView, this)"
+                 title="Drag a photo card or image file here to replace this reference" />
+            <div id="header-ref-dropzone" class="header-ref-dropzone"
+                 onclick="document.getElementById('folder-ref-file-input').click()"
+                 ondragover="handleRefDragOver(event, this)"
+                 ondragleave="this.classList.remove('dragover')"
+                 ondrop="handleRefDrop(event, currentView, this)"
+                 title="Drag a photo card or image file here, or click to upload a reference image">
+              Drop Photo or Click<br/>to Set Reference
+            </div>
             <div id="header-jersey-badge" class="sidebar-jersey-badge" style="display:none; width:56px; height:56px; font-size:1.15rem;"></div>
             <div>
               <div style="display:flex; align-items:center; gap:10px;">
@@ -1262,6 +1338,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="modal-header">
         <strong id="compare-title">Photo Preview</strong>
         <div style="display:flex; align-items:center; gap:10px;">
+          <button id="draw-ref-btn" class="btn-secondary" onclick="toggleDrawReferenceMode()">
+            Draw Reference Crop
+          </button>
           <button id="toggle-bbox-btn" class="btn-secondary" onclick="toggleBoundingBoxes()" style="border-color:rgba(16,185,129,0.5); color:#6ee7b7;">
             Bounding Boxes: ON
           </button>
@@ -1416,6 +1495,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <input type="radio" name="export-file-mode" id="export-mode-move" value="move" style="accent-color:var(--primary);" />
             <span>Move photos (Move directly into player folders)</span>
           </label>
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem; margin-top:4px; padding-top:8px; border-top:1px solid rgba(51,65,85,0.6);">
+            <input type="checkbox" id="export-include-ref-crops" style="width:16px; height:16px; accent-color:var(--primary); cursor:pointer;" />
+            <span>Include reference photos (<code>_reference_crop.jpg</code>) inside player folders</span>
+          </label>
         </div>
 
         <div id="export-progress" class="upload-progress">
@@ -1532,6 +1615,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     let isExporting = false;
     let activeUpdateDismissKey = '';
     let activeUpdateIsMock = false;
+    let isDrawRefMode = false;
+    let drawnRefBox = null;
+    let drawRefStart = null;
 
     const urlParams = new URLSearchParams(window.location.search);
     const returnUrl = urlParams.get('return_url');
@@ -1713,36 +1799,82 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById('upload-status-detail').textContent = detailText || '';
     }
 
+    function formatFileSize(bytes) {
+      const b = Number(bytes) || 0;
+      if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+      if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(b / 1024).toFixed(1)} KB`;
+    }
+
     async function handleFileSelect(fileList) {
-      if (!fileList || fileList.length === 0) return;
+      // Snapshot FileList immediately before any await (Chromium clears event.dataTransfer.files asynchronously)
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
 
       const prog = document.getElementById('upload-progress');
       prog.classList.add('visible');
-      setProgressBar(0, 'Uploading files...', '');
+      setProgressBar(1, 'Preparing upload...', `${files.length} file(s) selected`);
 
       try {
         await apiCall('/api/upload-start', 'POST', {});
 
-        for (let i = 0; i < fileList.length; i++) {
-          const file = fileList[i];
-          const uploadPct = ((i) / fileList.length) * 25;
+        const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks for smooth progress & low RAM usage
+        const totalBytes = files.reduce((sum, f) => sum + Math.max(f.size || 0, 1), 0);
+        let uploadedBytes = 0;
+
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const fileSize = file.size || 0;
+          const fileLabel = files.length > 1
+            ? `Uploading file ${i + 1} of ${files.length}: ${file.name}`
+            : `Uploading ${file.name}`;
+
           setProgressBar(
-            uploadPct,
-            `Uploading file ${i + 1} of ${fileList.length}: ${file.name}`,
-            `${(file.size / 1024).toFixed(1)} KB`
+            Math.max(1, Math.min(25, (uploadedBytes / totalBytes) * 25)),
+            fileLabel,
+            `0 B / ${formatFileSize(fileSize)}`
           );
-          const res = await fetch(`/api/upload-chunk?filename=${encodeURIComponent(file.name)}`, {
-            method: 'POST',
-            body: file,
-          });
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({ error: res.statusText }));
-            throw new Error(err.error || 'Upload failed');
+
+          if (fileSize === 0) {
+            const res = await fetch(
+              `/api/upload-chunk?filename=${encodeURIComponent(file.name)}&file_index=${i}&offset=0`,
+              { method: 'POST', body: file }
+            );
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({ error: res.statusText }));
+              throw new Error(err.error || 'Upload failed');
+            }
+            uploadedBytes += 1;
+            setProgressBar(
+              Math.max(1, Math.min(25, (uploadedBytes / totalBytes) * 25)),
+              fileLabel,
+              `${formatFileSize(0)} / ${formatFileSize(0)}`
+            );
+          } else {
+            for (let offset = 0; offset < fileSize; offset += CHUNK_SIZE) {
+              const end = Math.min(offset + CHUNK_SIZE, fileSize);
+              const chunk = file.slice(offset, end);
+              const res = await fetch(
+                `/api/upload-chunk?filename=${encodeURIComponent(file.name)}&file_index=${i}&offset=${offset}`,
+                { method: 'POST', body: chunk }
+              );
+              if (!res.ok) {
+                const err = await res.json().catch(() => ({ error: res.statusText }));
+                throw new Error(err.error || 'Upload failed');
+              }
+              uploadedBytes += (end - offset);
+              const uploadPct = Math.max(1, Math.min(25, (uploadedBytes / totalBytes) * 25));
+              setProgressBar(
+                uploadPct,
+                fileLabel,
+                `${formatFileSize(end)} / ${formatFileSize(fileSize)}`
+              );
+            }
           }
         }
 
         const scanJerseys = document.getElementById('scan-jerseys-checkbox') ? document.getElementById('scan-jerseys-checkbox').checked : true;
-        setProgressBar(25, scanJerseys ? 'Starting face & jersey detection...' : 'Starting face detection...', 'Preparing photos...');
+        setProgressBar(25, scanJerseys ? 'Starting face & jersey detection...' : 'Starting face detection...', 'Extracting & preparing photos...');
         await apiCall('/api/upload-finish', 'POST', { scan_jerseys: scanJerseys });
 
         while (true) {
@@ -1751,11 +1883,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
           if (p.error) {
             throw new Error(p.error);
           }
-          const combinedPct = 25 + Math.round((p.percent || 0) * 0.75);
+          const stageLower = (p.stage || '').toLowerCase();
+          const isExtractStage = stageLower.startsWith('extracting');
+          const combinedPct = isExtractStage
+            ? 25 + Math.round((p.percent || 0) * 0.10)
+            : 35 + Math.round((p.percent || 0) * 0.65);
+          const detailPrefix = isExtractStage ? 'Extracting' : 'Current photo';
           setProgressBar(
             combinedPct,
             p.stage || 'Scanning photos...',
-            p.current_file ? `Current photo: ${p.current_file} (${p.current}/${p.total})` : ''
+            p.current_file ? `${detailPrefix}: ${p.current_file} (${p.current}/${p.total})` : ''
           );
           if (!p.active) {
             break;
@@ -1867,10 +2004,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const item = document.createElement('div');
         item.className = 'folder-item' + (currentView === f.player_id ? ' active' : '');
         item.onclick = () => selectFolder(f.player_id);
+        item.addEventListener('dragover', (e) => handleRefDragOver(e, item, true));
+        item.addEventListener('dragleave', () => item.classList.remove('ref-drop-active'));
+        item.addEventListener('drop', (e) => handleRefDrop(e, f.player_id, item));
 
         const avatarHtml = f.reference_crop_url
           ? `<img class="sidebar-face-avatar" src="${f.reference_crop_url}" alt="${f.folder_name}" />`
-          : `<div class="sidebar-face-placeholder">No Face</div>`;
+          : `<div class="sidebar-face-placeholder" title="Drop a photo here to set folder reference">No Face</div>`;
 
         item.innerHTML = `
           <div style="display:flex; align-items:center; gap:10px; min-width:0;">
@@ -1916,6 +2056,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const renameBtn = document.getElementById('rename-folder-btn');
       const deleteBtn = document.getElementById('delete-folder-btn');
       const headerRefImg = document.getElementById('header-ref-face');
+      const headerRefDropzone = document.getElementById('header-ref-dropzone');
       const headerRefCap = document.getElementById('header-ref-caption');
       const headerJerseyBadge = document.getElementById('header-jersey-badge');
       const mergeGroup = document.getElementById('merge-folder-group');
@@ -1935,6 +2076,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         mergeJerseyGroup.style.display = 'none';
         playerAddJerseyGroup.style.display = 'none';
         headerRefImg.classList.remove('visible');
+        if (headerRefDropzone) headerRefDropzone.classList.remove('visible');
         headerRefCap.style.display = 'none';
         headerJerseyBadge.style.display = 'none';
         photosToShow = [...appState.all_photos];
@@ -1947,6 +2089,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         mergeJerseyGroup.style.display = 'none';
         playerAddJerseyGroup.style.display = 'none';
         headerRefImg.classList.remove('visible');
+        if (headerRefDropzone) headerRefDropzone.classList.remove('visible');
         headerRefCap.style.display = 'none';
         headerJerseyBadge.style.display = 'none';
         photosToShow = appState.all_photos.filter(p => p.in_no_folder);
@@ -1963,6 +2106,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         mergeGroup.style.display = 'none';
         playerAddJerseyGroup.style.display = 'none';
         headerRefImg.classList.remove('visible');
+        if (headerRefDropzone) headerRefDropzone.classList.remove('visible');
         headerRefCap.style.display = 'none';
 
         headerJerseyBadge.textContent = jFolder.folder_name;
@@ -2010,13 +2154,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
         jerseyOpts.push(`<option value="__CUSTOM__">+ Type Custom #...</option>`);
         playerAddJerseySelect.innerHTML = jerseyOpts.join('');
 
-        // Show Reference Face Thumbnail at the Top of the Folder Header!
+        // Show Reference Face Thumbnail (or Dropzone if Missing) at the Top of the Folder Header
         if (folder.reference_crop_url) {
           headerRefImg.src = folder.reference_crop_url;
           headerRefImg.classList.add('visible');
+          if (headerRefDropzone) headerRefDropzone.classList.remove('visible');
+          headerRefCap.textContent = 'Folder Reference Face (Drop photo/file to replace)';
           headerRefCap.style.display = 'block';
         } else {
           headerRefImg.classList.remove('visible');
+          if (headerRefDropzone) headerRefDropzone.classList.add('visible');
           headerRefCap.style.display = 'none';
         }
 
@@ -2061,6 +2208,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const isUnassigned = !photo.assigned_folders || photo.assigned_folders.length === 0;
         const card = document.createElement('div');
         card.className = 'photo-card' + (isUnassigned ? ' no-folder-warning' : '');
+        card.draggable = true;
+        card.addEventListener('dragstart', (e) => {
+          card.classList.add('dragging');
+          if (e.dataTransfer) {
+            e.dataTransfer.setData('application/x-personsort-photo', photo.id);
+            e.dataTransfer.effectAllowed = 'copy';
+          }
+        });
+        card.addEventListener('dragend', () => card.classList.remove('dragging'));
 
         const isViewingJerseyFolder = currentView.startsWith('jersey_');
         const simText = isViewingJerseyFolder
@@ -2262,6 +2418,73 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const name = prompt('Enter name for the new player folder (e.g. Player_23_Marcus):');
       if (!name || !name.trim()) return;
       appState = await apiCall('/api/create-folder', 'POST', { folder_name: name.trim() });
+      if (appState && appState.created_player_id) {
+        currentView = appState.created_player_id;
+      }
+      render();
+    }
+
+    function handleRefDragOver(event, el, isSidebar = false) {
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'copy';
+      }
+      if (el) {
+        el.classList.add(isSidebar ? 'ref-drop-active' : 'dragover');
+      }
+    }
+
+    async function handleRefDrop(event, targetPlayerId, el) {
+      event.preventDefault();
+      if (el) {
+        el.classList.remove('dragover');
+        el.classList.remove('ref-drop-active');
+      }
+      if (!targetPlayerId || targetPlayerId === '__ALL__' || targetPlayerId === '__UNASSIGNED__' || targetPlayerId.startsWith('jersey_')) {
+        return;
+      }
+
+      const photoId = event.dataTransfer ? event.dataTransfer.getData('application/x-personsort-photo') : '';
+      if (photoId) {
+        appState = await apiCall('/api/set-folder-reference-crop', 'POST', {
+          player_id: targetPlayerId,
+          photo_id: photoId,
+          bbox: null,
+        });
+        render();
+        return;
+      }
+
+      const droppedFiles = event.dataTransfer ? event.dataTransfer.files : null;
+      if (droppedFiles && droppedFiles.length > 0) {
+        await uploadFolderReferenceFile(targetPlayerId, droppedFiles[0]);
+      }
+    }
+
+    async function handleFolderRefFileInput(fileList) {
+      if (!fileList || fileList.length === 0) return;
+      const targetPlayerId = currentView;
+      const file = fileList[0];
+      const inp = document.getElementById('folder-ref-file-input');
+      if (inp) inp.value = '';
+      if (!targetPlayerId || targetPlayerId === '__ALL__' || targetPlayerId === '__UNASSIGNED__' || targetPlayerId.startsWith('jersey_')) {
+        return;
+      }
+      await uploadFolderReferenceFile(targetPlayerId, file);
+    }
+
+    async function uploadFolderReferenceFile(playerId, file) {
+      if (!playerId || !file) return;
+      const res = await fetch(
+        `/api/upload-folder-reference?player_id=${encodeURIComponent(playerId)}&filename=${encodeURIComponent(file.name || 'reference.jpg')}`,
+        { method: 'POST', body: file }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        alert('Error: ' + (err.error || res.statusText));
+        return;
+      }
+      appState = await res.json();
       render();
     }
 
@@ -2278,6 +2501,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     async function openCompareModal(photoId, initialFaceId = null) {
+      isDrawRefMode = false;
+      drawnRefBox = null;
+      drawRefStart = null;
       const data = await apiCall(`/api/compare?photo_id=${encodeURIComponent(photoId)}`);
       currentModalData = data;
       document.getElementById('compare-title').textContent =
@@ -2288,6 +2514,124 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
       await renderModalContents();
       document.getElementById('compare-modal').classList.add('open');
+    }
+
+    async function toggleDrawReferenceMode() {
+      isDrawRefMode = !isDrawRefMode;
+      drawnRefBox = null;
+      drawRefStart = null;
+      await renderModalContents();
+    }
+
+    function attachDrawRefHandlers(imgW, imgH) {
+      const stage = document.getElementById('compare-lightbox-stage');
+      const imgEl = document.getElementById('compare-stage-img');
+      if (!stage || !imgEl) return;
+
+      const updateDrawnRectUI = () => {
+        const rectEl = document.getElementById('draw-ref-rect');
+        const infoEl = document.getElementById('draw-ref-status');
+        const saveBtn = document.getElementById('save-drawn-ref-btn');
+        if (!drawnRefBox) {
+          if (rectEl) rectEl.style.display = 'none';
+          if (infoEl) infoEl.textContent = 'Click and drag a box around a player or face on the photo.';
+          if (saveBtn) saveBtn.disabled = true;
+          return;
+        }
+        const bw = Math.max(0, drawnRefBox.x2 - drawnRefBox.x1);
+        const bh = Math.max(0, drawnRefBox.y2 - drawnRefBox.y1);
+        if (rectEl) {
+          rectEl.setAttribute('x', String(drawnRefBox.x1));
+          rectEl.setAttribute('y', String(drawnRefBox.y1));
+          rectEl.setAttribute('width', String(bw));
+          rectEl.setAttribute('height', String(bh));
+          rectEl.style.display = (bw > 0 && bh > 0) ? 'block' : 'none';
+        }
+        const isValidSize = bw >= 8 && bh >= 8;
+        if (infoEl) {
+          infoEl.textContent = isValidSize
+            ? `Selected crop: ${bw} x ${bh} px`
+            : 'Drag a larger box (at least 8 x 8 px).';
+        }
+        if (saveBtn) saveBtn.disabled = !isValidSize;
+      };
+
+      const toImageCoords = (clientX, clientY) => {
+        const r = imgEl.getBoundingClientRect();
+        const nx = Math.max(0, Math.min(imgW, Math.round(((clientX - r.left) / Math.max(1, r.width)) * imgW)));
+        const ny = Math.max(0, Math.min(imgH, Math.round(((clientY - r.top) / Math.max(1, r.height)) * imgH)));
+        return { x: nx, y: ny };
+      };
+
+      stage.onmousedown = (e) => {
+        if (!isDrawRefMode || e.button !== 0) return;
+        e.preventDefault();
+        const pt = toImageCoords(e.clientX, e.clientY);
+        drawRefStart = pt;
+        drawnRefBox = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+        updateDrawnRectUI();
+
+        const onMove = (moveEv) => {
+          if (!drawRefStart) return;
+          const cur = toImageCoords(moveEv.clientX, moveEv.clientY);
+          drawnRefBox = {
+            x1: Math.min(drawRefStart.x, cur.x),
+            y1: Math.min(drawRefStart.y, cur.y),
+            x2: Math.max(drawRefStart.x, cur.x),
+            y2: Math.max(drawRefStart.y, cur.y),
+          };
+          updateDrawnRectUI();
+        };
+
+        const onUp = () => {
+          drawRefStart = null;
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+
+      updateDrawnRectUI();
+    }
+
+    async function saveDrawnReferenceCrop() {
+      if (!currentModalData || !drawnRefBox) return;
+      const bw = drawnRefBox.x2 - drawnRefBox.x1;
+      const bh = drawnRefBox.y2 - drawnRefBox.y1;
+      if (bw < 8 || bh < 8) {
+        alert('Please draw a crop box at least 8 x 8 pixels.');
+        return;
+      }
+
+      const sel = document.getElementById('draw-ref-folder-select');
+      let targetPlayerId = sel ? sel.value : '';
+      if (!targetPlayerId) {
+        alert('Please select or create a target player folder.');
+        return;
+      }
+
+      if (targetPlayerId === '__NEW__') {
+        const name = prompt('Enter name for the new player folder (e.g. Player_23_Marcus):');
+        if (!name || !name.trim()) return;
+        const createdState = await apiCall('/api/create-folder', 'POST', { folder_name: name.trim() });
+        targetPlayerId = createdState.created_player_id || '';
+        appState = createdState;
+        if (!targetPlayerId) return;
+        currentView = targetPlayerId;
+      }
+
+      appState = await apiCall('/api/set-folder-reference-crop', 'POST', {
+        player_id: targetPlayerId,
+        photo_id: currentModalData.photo_id,
+        bbox: drawnRefBox,
+      });
+      isDrawRefMode = false;
+      drawnRefBox = null;
+      drawRefStart = null;
+      render();
+      await openCompareModal(currentModalData.photo_id, activeFaceId);
     }
 
     async function selectFaceInModal(faceId) {
@@ -2421,21 +2765,74 @@ INDEX_HTML = r"""<!DOCTYPE html>
       };
       updateToggleBtnUI();
 
+      const drawBtn = document.getElementById('draw-ref-btn');
+      if (drawBtn) {
+        drawBtn.textContent = isDrawRefMode ? 'Draw Reference Crop: ON' : 'Draw Reference Crop';
+        drawBtn.style.borderColor = isDrawRefMode ? 'rgba(245,158,11,0.75)' : 'var(--border)';
+        drawBtn.style.color = isDrawRefMode ? '#fcd34d' : 'var(--text)';
+      }
+
+      let drawRefBarHtml = '';
+      if (isDrawRefMode) {
+        const allFolders = [...((appState && appState.folders) || [])].sort((a, b) =>
+          naturalCollator.compare(a.folder_name, b.folder_name)
+        );
+        const defaultTarget = (
+          currentView !== '__ALL__' &&
+          currentView !== '__UNASSIGNED__' &&
+          !currentView.startsWith('jersey_')
+        )
+          ? currentView
+          : ((allFolders.find(f => !f.reference_crop_url) || allFolders[0] || {}).player_id || '__NEW__');
+
+        const optsHtml = allFolders.map(f => {
+          const selectedAttr = f.player_id === defaultTarget ? ' selected' : '';
+          const tag = f.reference_crop_url ? '' : ' (No Reference)';
+          return `<option value="${escapeHtml(f.player_id)}"${selectedAttr}>${escapeHtml(f.folder_name)}${tag}</option>`;
+        }).join('') + `<option value="__NEW__"${defaultTarget === '__NEW__' ? ' selected' : ''}>+ Create New Folder...</option>`;
+
+        drawRefBarHtml = `
+          <div class="draw-ref-bar">
+            <div style="display:flex; flex-direction:column; gap:2px;">
+              <strong style="font-size:0.86rem; color:#fcd34d;">Draw Reference Crop Mode</strong>
+              <span id="draw-ref-status" style="font-size:0.8rem; color:var(--muted);">Click and drag a box around a player or face on the photo.</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <select id="draw-ref-folder-select" class="header-select">${optsHtml}</select>
+              <button id="save-drawn-ref-btn" type="button" class="btn-commit" style="padding:7px 14px; font-size:0.82rem;" disabled onclick="saveDrawnReferenceCrop()">
+                Save as Folder Reference
+              </button>
+              <button type="button" class="btn-secondary" onclick="toggleDrawReferenceMode()">Cancel</button>
+            </div>
+          </div>
+        `;
+      }
+
+      const showSvg = showBoundingBoxes || isDrawRefMode;
+      const drawStroke = Math.max(3, strokeW);
+
       body.innerHTML = `
         <div class="lightbox-stage-wrap">
-          <div class="lightbox-stage">
-            <img src="${data.photo_url}" alt="${data.photo_id}" />
-            <svg id="photo-bbox-svg" class="face-overlay-svg" viewBox="0 0 ${imgW} ${imgH}" preserveAspectRatio="xMidYMid meet" style="display:${showBoundingBoxes ? 'block' : 'none'};">
-              ${svgBodyBoxesHtml}
-              ${svgNumberBoxesHtml}
-              ${svgBoxesHtml}
+          <div id="compare-lightbox-stage" class="lightbox-stage${isDrawRefMode ? ' draw-ref-mode' : ''}">
+            <img id="compare-stage-img" src="${data.photo_url}" alt="${data.photo_id}" />
+            <svg id="photo-bbox-svg" class="face-overlay-svg" viewBox="0 0 ${imgW} ${imgH}" preserveAspectRatio="xMidYMid meet" style="display:${showSvg ? 'block' : 'none'};">
+              ${showBoundingBoxes ? svgBodyBoxesHtml : ''}
+              ${showBoundingBoxes ? svgNumberBoxesHtml : ''}
+              ${showBoundingBoxes ? svgBoxesHtml : ''}
+              <rect id="draw-ref-rect" x="0" y="0" width="0" height="0"
+                    fill="rgba(245, 158, 11, 0.16)" stroke="#f59e0b"
+                    stroke-width="${drawStroke}" stroke-dasharray="8,5" rx="4"
+                    style="display:none;" pointer-events="none" />
             </svg>
           </div>
+          ${drawRefBarHtml}
           <div style="display:flex; align-items:center; justify-content:space-between; width:100%; max-width:900px; gap:12px; flex-wrap:wrap;">
             <div style="font-size:0.84rem; color:var(--muted);">
-              ${boxes.length > 0
-                ? `Click on a face bounding box in the photo above to view its cropped reference face and top 5-10 closest matches.`
-                : `No face bounding boxes detected in this photo.`}
+              ${isDrawRefMode
+                ? `Drag a rectangle anywhere on the photo to crop a reference thumbnail for a folder.`
+                : (boxes.length > 0
+                  ? `Click on a face bounding box in the photo above to view its cropped reference face and top 5-10 closest matches.`
+                  : `No face bounding boxes detected in this photo. Use "Draw Reference Crop" to manually crop a player reference.`)}
             </div>
             <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:0.84rem; color:var(--text); user-select:none; background:#0f172a; padding:5px 10px; border-radius:6px; border:1px solid var(--border);">
               <input type="checkbox" id="toggle-bbox-checkbox" ${showBoundingBoxes ? 'checked' : ''} onchange="toggleBoundingBoxes()" style="accent-color:var(--primary); cursor:pointer;" />
@@ -2445,10 +2842,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
         ${faceMatchesHtml}
       `;
+
+      if (isDrawRefMode) {
+        attachDrawRefHandlers(imgW, imgH);
+      }
     }
 
     function toggleBoundingBoxes() {
       showBoundingBoxes = !showBoundingBoxes;
+      if (isDrawRefMode) {
+        renderModalContents();
+        return;
+      }
       const svgEl = document.getElementById('photo-bbox-svg');
       if (svgEl) {
         svgEl.style.display = showBoundingBoxes ? 'block' : 'none';
@@ -2466,6 +2871,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     function closeCompareModal() {
+      isDrawRefMode = false;
+      drawnRefBox = null;
+      drawRefStart = null;
       document.getElementById('compare-modal').classList.remove('open');
     }
 
@@ -2510,6 +2918,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       } else {
         document.getElementById('export-dest-local').checked = true;
       }
+
+      const refCropChk = document.getElementById('export-include-ref-crops');
+      if (refCropChk) refCropChk.checked = false;
 
       updateExportDestUI();
       document.getElementById('export-modal').classList.add('open');
@@ -2566,6 +2977,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const localDir = (document.getElementById('export-local-dir').value || '').trim();
       const dbxDir = (document.getElementById('export-dropbox-dir').value || '').trim();
       const fileMode = document.getElementById('export-mode-move').checked ? 'move' : 'copy';
+      const saveCrops = Boolean(
+        document.getElementById('export-include-ref-crops') &&
+        document.getElementById('export-include-ref-crops').checked
+      );
 
       if (isDbx) {
         if (!dropboxStatus || !dropboxStatus.connected) {
@@ -2603,6 +3018,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           local_output_dir: localDir,
           dropbox_output_folder: dbxDir,
           file_mode: fileMode,
+          save_crops: saveCrops,
         });
 
         while (true) {
@@ -3340,6 +3756,8 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
     server_port: int = 8080
     staging_files: list[Path] = []
     staging_dir: Path | None = None
+    staging_file_map: dict[str, Path] = {}
+    _staging_lock = threading.Lock()
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -3360,6 +3778,7 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -3528,37 +3947,112 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
         route = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        content_len = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
-
         try:
-            if route == "/api/upload-start":
-                CurationRequestHandler.staging_dir = Path(
-                    tempfile.mkdtemp(prefix="personsort_stage_")
-                )
-                CurationRequestHandler.staging_files = []
-                self._send_json({"status": "ready"})
-                return
+            content_len = int(self.headers.get("Content-Length", "0"))
 
             if route == "/api/upload-chunk":
-                if CurationRequestHandler.staging_dir is None:
+                raw_name = query.get("filename", ["upload.bin"])[0]
+                safe_name = Path(raw_name).name or "upload.bin"
+                file_index = int(query.get("file_index", ["0"])[0])
+                offset = max(0, int(query.get("offset", ["0"])[0]))
+                file_key = f"{file_index}:{safe_name}"
+
+                with CurationRequestHandler._staging_lock:
+                    if CurationRequestHandler.staging_dir is None:
+                        CurationRequestHandler.staging_dir = Path(
+                            tempfile.mkdtemp(prefix="personsort_stage_")
+                        )
+                    stage_dir = CurationRequestHandler.staging_dir
+                    if offset == 0 or file_key not in CurationRequestHandler.staging_file_map:
+                        candidate = stage_dir / safe_name
+                        if (
+                            candidate in CurationRequestHandler.staging_files
+                            and CurationRequestHandler.staging_file_map.get(file_key) != candidate
+                        ):
+                            candidate = stage_dir / f"{candidate.stem}_{file_index}{candidate.suffix}"
+                        CurationRequestHandler.staging_file_map[file_key] = candidate
+                        if candidate not in CurationRequestHandler.staging_files:
+                            CurationRequestHandler.staging_files.append(candidate)
+                    dest = CurationRequestHandler.staging_file_map[file_key]
+
+                # Stream upload directly to disk in 1 MB blocks to avoid multi-GB RAM spikes
+                if offset > 0 and dest.exists():
+                    open_mode = "r+b"
+                else:
+                    open_mode = "wb"
+
+                remaining = max(0, content_len)
+                bytes_written = 0
+                with open(dest, open_mode) as out_f:
+                    if open_mode == "r+b":
+                        out_f.seek(offset)
+                    while remaining > 0:
+                        buf = self.rfile.read(min(1024 * 1024, remaining))
+                        if not buf:
+                            raise IOError(
+                                "Upload stream ended unexpectedly before all bytes were received."
+                            )
+                        out_f.write(buf)
+                        remaining -= len(buf)
+                        bytes_written += len(buf)
+
+                self._send_json(
+                    {
+                        "status": "uploaded",
+                        "filename": dest.name,
+                        "offset": offset,
+                        "bytes_written": bytes_written,
+                    }
+                )
+                return
+
+            if route == "/api/upload-folder-reference":
+                player_id = query.get("player_id", [""])[0]
+                filename = Path(query.get("filename", ["reference.jpg"])[0]).name or "reference.jpg"
+                max_ref_bytes = 50 * 1024 * 1024
+                if content_len > max_ref_bytes:
+                    raise ValueError("Reference image exceeds the 50 MB size limit.")
+                buf = bytearray()
+                remaining = max(0, content_len)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise IOError("Reference upload stream ended unexpectedly.")
+                    buf.extend(chunk)
+                    remaining -= len(chunk)
+                state = self.session.set_folder_reference_from_bytes(
+                    player_id=player_id,
+                    image_bytes=bytes(buf),
+                    filename=filename,
+                )
+                self._send_json(state)
+                return
+
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+
+            if route == "/api/upload-start":
+                with CurationRequestHandler._staging_lock:
                     CurationRequestHandler.staging_dir = Path(
                         tempfile.mkdtemp(prefix="personsort_stage_")
                     )
-                raw_name = query.get("filename", ["upload.bin"])[0]
-                safe_name = Path(raw_name).name
-                dest = CurationRequestHandler.staging_dir / safe_name
-                dest.write_bytes(raw_body)
-                CurationRequestHandler.staging_files.append(dest)
-                self._send_json({"status": "uploaded", "filename": safe_name})
+                    CurationRequestHandler.staging_files = []
+                    CurationRequestHandler.staging_file_map = {}
+                self._send_json({"status": "ready"})
                 return
 
             if route == "/api/upload-finish":
                 data = json.loads(raw_body.decode("utf-8")) if raw_body else {}
                 scan_jerseys = bool(data.get("scan_jerseys", True))
+                with CurationRequestHandler._staging_lock:
+                    files_to_process = list(CurationRequestHandler.staging_files)
+                    stage_dir_to_clean = CurationRequestHandler.staging_dir
+                    CurationRequestHandler.staging_dir = None
+                    CurationRequestHandler.staging_files = []
+                    CurationRequestHandler.staging_file_map = {}
                 self.session.start_background_processing(
-                    CurationRequestHandler.staging_files,
+                    files_to_process,
                     enable_jersey_ocr=scan_jerseys,
+                    cleanup_staging_dir=stage_dir_to_clean,
                 )
                 self._send_json({"status": "processing_started"})
                 return
@@ -3673,6 +4167,15 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(state)
                 return
 
+            if route == "/api/set-folder-reference-crop":
+                state = self.session.set_folder_reference_from_photo(
+                    player_id=str(data.get("player_id", "")),
+                    photo_id=str(data.get("photo_id", "")),
+                    bbox=data.get("bbox"),
+                )
+                self._send_json(state)
+                return
+
             if route == "/api/dropbox/process":
                 folder_path = (
                     str(data["folder_path"])
@@ -3719,12 +4222,14 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
                 local_out = str(data["local_output_dir"]) if "local_output_dir" in data else None
                 dbx_out = str(data["dropbox_output_folder"]) if "dropbox_output_folder" in data else None
                 file_mode = str(data.get("file_mode", "copy"))
+                save_crops = bool(data.get("save_crops", False))
                 ns_override = str(data["shared_folder_id"]) if "shared_folder_id" in data else None
                 self.session.start_background_export(
                     destination_type=dest_type,
                     local_output_dir=local_out,
                     dropbox_output_folder=dbx_out,
                     file_mode=file_mode,
+                    save_crops=save_crops,
                     dropbox_manager=self.dropbox_manager,
                     shared_folder_id=ns_override,
                 )
@@ -3743,13 +4248,20 @@ class CurationRequestHandler(BaseHTTPRequestHandler):
             if route == "/api/commit":
                 if any(
                     k in data
-                    for k in ("destination_type", "local_output_dir", "dropbox_output_folder", "file_mode")
+                    for k in (
+                        "destination_type",
+                        "local_output_dir",
+                        "dropbox_output_folder",
+                        "file_mode",
+                        "save_crops",
+                    )
                 ):
                     result = self.session.commit_export(
                         destination_type=str(data.get("destination_type", "local")),
                         local_output_dir=str(data["local_output_dir"]) if "local_output_dir" in data else None,
                         dropbox_output_folder=str(data["dropbox_output_folder"]) if "dropbox_output_folder" in data else None,
                         file_mode=str(data.get("file_mode", "copy")),
+                        save_crops=bool(data["save_crops"]) if "save_crops" in data else None,
                         dropbox_manager=self.dropbox_manager,
                         shared_folder_id=str(data["shared_folder_id"]) if "shared_folder_id" in data else None,
                     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from pathlib import Path
 import re
 import shutil
@@ -12,9 +13,15 @@ from typing import Any, Callable, Optional
 import zipfile
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
 except ImportError:
     Image = None  # type: ignore
+    ImageOps = None  # type: ignore
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore
 
 try:
     import cv2
@@ -26,7 +33,7 @@ from config import SortConfig, has_downloaded_models
 from face_detector import FaceDetector, normalize_embedding
 from image_loader import crop_region, is_supported_image, load_image_bgr, save_image_bgr, scan_images
 from matcher import build_jersey_folders, compute_pairwise_photo_similarities, group_players
-from models import JerseyFolder, PlayerDetection, PlayerProfile, _dot_similarity
+from models import BoundingBox, JerseyFolder, PlayerDetection, PlayerProfile, _dot_similarity
 from organizer import (
     load_reference_profiles,
     natural_sort_key,
@@ -40,6 +47,9 @@ def _sanitize_folder_name(raw_name: str) -> str:
     """Strip filesystem-unsafe characters from a user-supplied folder name."""
     cleaned = re.sub(r'[<>:"/\\|?*]+', "_", raw_name.strip())
     return cleaned or "Unnamed_Player"
+
+
+logger = logging.getLogger(__name__)
 
 
 class CurationSession:
@@ -72,6 +82,7 @@ class CurationSession:
         self.detection_by_face_id: dict[str, PlayerDetection] = {}
         self.face_id_by_detection: dict[int, str] = {}
         self._face_crop_cache: dict[str, bytes] = {}
+        self._custom_ref_counter: int = 0
 
         self.profiles: dict[str, PlayerProfile] = dict(profiles or {})
         self.jersey_folders: dict[str, JerseyFolder] = (
@@ -142,6 +153,8 @@ class CurationSession:
 
     def _get_best_face_id_for_profile(self, prof: PlayerProfile) -> Optional[str]:
         """Return the best reference `face_id` for a player folder."""
+        if prof.custom_reference_face_id:
+            return prof.custom_reference_face_id
         fid = self._get_face_id_for_detection(prof.best_detection)
         if fid:
             return fid
@@ -248,7 +261,10 @@ class CurationSession:
         return self.to_state_dict()
 
     def start_background_processing(
-        self, saved_files: list[Path], enable_jersey_ocr: Optional[bool] = None
+        self,
+        saved_files: list[Path],
+        enable_jersey_ocr: Optional[bool] = None,
+        cleanup_staging_dir: Optional[Path] = None,
     ) -> None:
         """Launch photo extraction, face detection, and jersey recognition in a background thread."""
         if enable_jersey_ocr is not None:
@@ -264,14 +280,18 @@ class CurationSession:
         )
         thread = threading.Thread(
             target=self._run_processing_worker,
-            args=(list(saved_files),),
+            args=(list(saved_files), cleanup_staging_dir),
             daemon=True,
         )
         thread.start()
 
-    def _run_processing_worker(self, saved_files: list[Path]) -> None:
+    def _run_processing_worker(
+        self,
+        saved_files: list[Path],
+        cleanup_staging_dir: Optional[Path] = None,
+    ) -> None:
         try:
-            self.process_uploaded_files(saved_files)
+            self.process_uploaded_files(saved_files, cleanup_staging_dir=cleanup_staging_dir)
             self._update_progress(
                 active=False,
                 stage="Complete",
@@ -279,6 +299,7 @@ class CurationSession:
                 total=len(self.all_photos),
             )
         except Exception as exc:
+            logger.exception("Background photo processing failed:")
             self._update_progress(
                 active=False,
                 stage="Error",
@@ -336,6 +357,7 @@ class CurationSession:
                 total=len(self.all_photos),
             )
         except Exception as exc:
+            logger.exception("Background photo processing failed:")
             self._update_progress(
                 active=False,
                 stage="Error",
@@ -409,7 +431,11 @@ class CurationSession:
 
         return self._run_detection_and_grouping(image_paths)
 
-    def process_uploaded_files(self, saved_files: list[Path]) -> dict[str, Any]:
+    def process_uploaded_files(
+        self,
+        saved_files: list[Path],
+        cleanup_staging_dir: Optional[Path] = None,
+    ) -> dict[str, Any]:
         """
         Extract any `.zip` archives among `saved_files`, scan all supported images,
         run InsightFace detection + Body/Jersey OCR + DBSCAN clustering, and switch to review mode.
@@ -420,15 +446,51 @@ class CurationSession:
         self._upload_dir = batch_dir
         extract_dir = batch_dir / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
+        extract_root = extract_dir.resolve()
 
-        for file_path in saved_files:
-            if file_path.suffix.lower() == ".zip":
-                with zipfile.ZipFile(file_path, "r") as zf:
-                    zf.extractall(extract_dir)
-            elif is_supported_image(file_path):
-                target = extract_dir / file_path.name
-                if target != file_path:
-                    shutil.copy2(file_path, target)
+        try:
+            for file_path in saved_files:
+                if file_path.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(file_path, "r") as zf:
+                        members = [
+                            info
+                            for info in zf.infolist()
+                            if not info.is_dir()
+                            and "__MACOSX/" not in info.filename.replace("\\", "/")
+                            and not Path(info.filename).name.startswith(".")
+                        ]
+                        total_members = max(len(members), 1)
+                        for idx, info in enumerate(members, start=1):
+                            member_rel = Path(info.filename.replace("\\", "/"))
+                            safe_parts = [
+                                part for part in member_rel.parts if part not in ("", ".", "..", "/", "\\")
+                            ]
+                            if not safe_parts:
+                                continue
+                            dest_path = (extract_root / Path(*safe_parts)).resolve()
+                            if extract_root not in dest_path.parents and dest_path != extract_root:
+                                continue
+                            dest_path.parent.mkdir(parents=True, exist_ok=True)
+                            with zf.open(info, "r") as src_f, open(dest_path, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                            self._update_progress(
+                                active=True,
+                                stage=f"Extracting {file_path.name} ({idx}/{total_members})...",
+                                current=idx,
+                                total=total_members,
+                                current_file=dest_path.name,
+                            )
+                elif is_supported_image(file_path):
+                    target = extract_dir / file_path.name
+                    if target != file_path:
+                        shutil.copy2(file_path, target)
+        finally:
+            if cleanup_staging_dir is not None:
+                try:
+                    if cleanup_staging_dir.exists():
+                        shutil.rmtree(cleanup_staging_dir, ignore_errors=True)
+                except OSError:
+                    pass
 
         image_paths = scan_images(extract_dir, recursive=True)
         if not image_paths:
@@ -543,6 +605,10 @@ class CurationSession:
         """Return JPEG bytes for the cropped face identified by `face_id`."""
         if face_id in self._face_crop_cache:
             return self._face_crop_cache[face_id]
+
+        for prof in self.profiles.values():
+            if prof.custom_reference_face_id == face_id and prof.custom_reference_jpeg:
+                return prof.custom_reference_jpeg
 
         det = self.detection_by_face_id.get(face_id)
         if det is None or det.face_bbox is None:
@@ -1106,6 +1172,208 @@ class CurationSession:
         state["created_player_id"] = base_id
         return state
 
+    @staticmethod
+    def _encode_bgr_jpeg(img_bgr: Any, quality: int = 92) -> Optional[bytes]:
+        if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+            return None
+        if Image is not None:
+            try:
+                rgb = img_bgr[:, :, ::-1]
+                buf = io.BytesIO()
+                Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
+                return buf.getvalue()
+            except Exception:
+                pass
+        if cv2 is not None:
+            try:
+                ok, encoded = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                if ok:
+                    return encoded.tobytes()
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _decode_bytes_to_bgr(image_bytes: bytes) -> Optional[Any]:
+        if not image_bytes:
+            return None
+        if Image is not None and ImageOps is not None and np is not None:
+            try:
+                with Image.open(io.BytesIO(image_bytes)) as pil_img:
+                    pil_img = ImageOps.exif_transpose(pil_img)
+                    rgb_img = pil_img.convert("RGB")
+                    rgb_arr = np.asarray(rgb_img, dtype=np.uint8)
+                    return np.ascontiguousarray(rgb_arr[:, :, ::-1])
+            except Exception:
+                pass
+        if cv2 is not None and np is not None:
+            try:
+                arr = np.frombuffer(image_bytes, dtype=np.uint8)
+                decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if decoded is not None:
+                    return decoded
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _set_profile_custom_embedding(prof: PlayerProfile, emb: Any) -> None:
+        if prof.custom_reference_embedding is not None:
+            prev_emb = prof.custom_reference_embedding
+            prof.embeddings = [e for e in prof.embeddings if e is not prev_emb]
+        prof.custom_reference_embedding = emb
+        prof.embeddings.append(emb)
+        prof.recompute_similarities()
+
+    def _apply_custom_reference_bgr(
+        self,
+        prof: PlayerProfile,
+        crop_bgr: Any,
+        source_photo_path: Optional[Path] = None,
+        crop_bbox: Optional[BoundingBox] = None,
+    ) -> str:
+        jpeg_bytes = self._encode_bgr_jpeg(crop_bgr)
+        if not jpeg_bytes:
+            raise ValueError("Could not encode reference image.")
+
+        self._custom_ref_counter += 1
+        ref_id = f"ref_{self._custom_ref_counter:04d}"
+
+        prof.custom_reference_face_id = ref_id
+        prof.custom_reference_jpeg = jpeg_bytes
+        self._face_crop_cache[ref_id] = jpeg_bytes
+
+        # Best-effort face embedding extraction so similarity scores & suggestions update
+        try:
+            if self._detector is None:
+                self._detector = FaceDetector(self.config)
+            if cv2 is not None:
+                pad = 32
+                detect_img = cv2.copyMakeBorder(
+                    crop_bgr, pad, pad, pad, pad, borderType=cv2.BORDER_REPLICATE
+                )
+            else:
+                detect_img = crop_bgr
+            dets = self._detector.detect_in_image(
+                source_photo_path or Path("_custom_ref.jpg"),
+                image_bgr=detect_img,
+            )
+            face_dets = [d for d in dets if d.has_face and d.face_embedding is not None]
+            if face_dets:
+                best = face_dets[0]
+                emb = normalize_embedding(best.face_embedding)  # type: ignore[arg-type]
+                self._set_profile_custom_embedding(prof, emb)
+                h_c, w_c = crop_bgr.shape[:2]
+                ref_box = crop_bbox or BoundingBox(
+                    0,
+                    0,
+                    int(w_c),
+                    int(h_c),
+                    confidence=best.face_bbox.confidence if best.face_bbox else 1.0,
+                )
+                self.detection_by_face_id[ref_id] = PlayerDetection(
+                    image_path=source_photo_path or Path("_custom_ref.jpg"),
+                    face_bbox=ref_box,
+                    face_embedding=emb,
+                    assigned_player_id=prof.player_id,
+                    match_similarity=1.0,
+                )
+        except Exception as exc:
+            logger.debug("Optional face detection on custom reference skipped: %s", exc)
+
+        self.edit_count += 1
+        return ref_id
+
+    def set_folder_reference_from_photo(
+        self,
+        player_id: str,
+        photo_id: str,
+        bbox: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Set a player folder's reference image from a full photo or a drawn bounding box."""
+        prof = self.profiles.get(player_id)
+        if prof is None:
+            raise ValueError(f"Unknown folder: {player_id}")
+        photo_path = self.photo_by_id.get(photo_id)
+        if photo_path is None or not photo_path.is_file():
+            raise ValueError(f"Unknown photo: {photo_id}")
+
+        img_bgr = load_image_bgr(photo_path)
+        if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+            raise ValueError(f"Could not read photo: {photo_id}")
+        img_h, img_w = img_bgr.shape[:2]
+
+        if bbox is not None:
+            x1 = max(0, min(img_w, int(round(float(bbox.get("x1", 0))))))
+            y1 = max(0, min(img_h, int(round(float(bbox.get("y1", 0))))))
+            x2 = max(0, min(img_w, int(round(float(bbox.get("x2", 0))))))
+            y2 = max(0, min(img_h, int(round(float(bbox.get("y2", 0))))))
+            if x2 < x1:
+                x1, x2 = x2, x1
+            if y2 < y1:
+                y1, y2 = y2, y1
+            crop_box = BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2, confidence=1.0)
+            if crop_box.width < 8 or crop_box.height < 8:
+                raise ValueError("Selected reference crop area is too small.")
+            crop_bgr = crop_region(img_bgr, crop_box, padding_ratio=0.04)
+            if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0:
+                raise ValueError("Could not crop the selected region.")
+            self._apply_custom_reference_bgr(
+                prof, crop_bgr, source_photo_path=photo_path, crop_bbox=crop_box
+            )
+            return self.to_state_dict()
+
+        # Whole photo dropped onto folder reference slot: reuse best detected face if present
+        photo_face_dets = [
+            d
+            for d in self.all_detections
+            if d.image_path == photo_path
+            and d.has_face
+            and d.face_embedding is not None
+            and d.face_bbox is not None
+        ]
+        if photo_face_dets:
+            photo_face_dets.sort(key=lambda d: d.face_quality_score, reverse=True)
+            best_det = photo_face_dets[0]
+            crop_bgr = crop_region(img_bgr, best_det.face_bbox, padding_ratio=0.28)
+            jpeg_bytes = self._encode_bgr_jpeg(crop_bgr) if crop_bgr is not None else None
+            if jpeg_bytes:
+                self._custom_ref_counter += 1
+                ref_id = f"ref_{self._custom_ref_counter:04d}"
+                emb = normalize_embedding(best_det.face_embedding)  # type: ignore[arg-type]
+                prof.custom_reference_face_id = ref_id
+                prof.custom_reference_jpeg = jpeg_bytes
+                self._set_profile_custom_embedding(prof, emb)
+                self._face_crop_cache[ref_id] = jpeg_bytes
+                self.detection_by_face_id[ref_id] = PlayerDetection(
+                    image_path=photo_path,
+                    face_bbox=best_det.face_bbox,
+                    face_embedding=emb,
+                    assigned_player_id=prof.player_id,
+                    match_similarity=1.0,
+                )
+                self.edit_count += 1
+                return self.to_state_dict()
+
+        self._apply_custom_reference_bgr(prof, img_bgr, source_photo_path=photo_path)
+        return self.to_state_dict()
+
+    def set_folder_reference_from_bytes(
+        self,
+        player_id: str,
+        image_bytes: bytes,
+        filename: str = "reference.jpg",
+    ) -> dict[str, Any]:
+        """Set a player folder's reference image from raw uploaded image bytes."""
+        prof = self.profiles.get(player_id)
+        if prof is None:
+            raise ValueError(f"Unknown folder: {player_id}")
+        img_bgr = self._decode_bytes_to_bgr(image_bytes)
+        if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+            raise ValueError(f"Unsupported or unreadable image file: {filename}")
+        self._apply_custom_reference_bgr(prof, img_bgr)
+        return self.to_state_dict()
+
     def delete_folder(self, player_id: str) -> dict[str, Any]:
         """
         Delete `player_id` folder completely (supports both player folders and `jersey_X` folders).
@@ -1169,6 +1437,7 @@ class CurationSession:
         local_output_dir: Optional[str] = None,
         dropbox_output_folder: Optional[str] = None,
         file_mode: str = "copy",
+        save_crops: Optional[bool] = None,
         dropbox_manager: Optional[Any] = None,
         shared_folder_id: Optional[str] = None,
     ) -> None:
@@ -1193,6 +1462,7 @@ class CurationSession:
                 "local_output_dir": local_output_dir,
                 "dropbox_output_folder": dropbox_output_folder,
                 "file_mode": file_mode,
+                "save_crops": save_crops,
                 "dropbox_manager": dropbox_manager,
                 "shared_folder_id": shared_folder_id,
             },
@@ -1207,6 +1477,7 @@ class CurationSession:
         local_output_dir: Optional[str],
         dropbox_output_folder: Optional[str],
         file_mode: str,
+        save_crops: Optional[bool],
         dropbox_manager: Optional[Any],
         shared_folder_id: Optional[str],
     ) -> None:
@@ -1225,6 +1496,7 @@ class CurationSession:
                 local_output_dir=local_output_dir,
                 dropbox_output_folder=dropbox_output_folder,
                 file_mode=file_mode,
+                save_crops=save_crops,
                 dropbox_manager=dropbox_manager,
                 shared_folder_id=shared_folder_id,
                 progress_callback=_export_progress,
@@ -1251,6 +1523,7 @@ class CurationSession:
         local_output_dir: Optional[str] = None,
         dropbox_output_folder: Optional[str] = None,
         file_mode: str = "copy",
+        save_crops: Optional[bool] = None,
         dropbox_manager: Optional[Any] = None,
         shared_folder_id: Optional[str] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
@@ -1288,6 +1561,7 @@ class CurationSession:
                 file_mode=clean_mode,
                 dropbox_entry_by_path=self.dropbox_entry_by_path,
                 shared_folder_id=ns_id,
+                save_crops=save_crops,
                 progress_callback=progress_callback,
             )
             self.last_commit_summary = summary
@@ -1310,6 +1584,7 @@ class CurationSession:
                 dropbox_manager=dropbox_manager,
                 dropbox_entry_by_path=self.dropbox_entry_by_path,
                 dropbox_loaded_as_thumbnails=self.dropbox_loaded_as_thumbnails,
+                save_crops=save_crops,
                 progress_callback=progress_callback,
             )
             print_summary_table(summary, out_dir)

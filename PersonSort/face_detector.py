@@ -116,7 +116,10 @@ class FaceDetector:
         )
         try:
             self._app = FaceAnalysis(
-                name=self.model_name, providers=providers, **app_kwargs
+                name=self.model_name,
+                providers=providers,
+                allowed_modules=["detection", "recognition"],
+                **app_kwargs,
             )
             self._app.prepare(
                 ctx_id=ctx_id,
@@ -133,6 +136,7 @@ class FaceDetector:
             self._app = FaceAnalysis(
                 name=self.model_name,
                 providers=["CPUExecutionProvider"],
+                allowed_modules=["detection", "recognition"],
                 **app_kwargs,
             )
             self._app.prepare(
@@ -166,7 +170,10 @@ class FaceDetector:
             if det_score < self.config.det_thresh:
                 continue
 
-            box = face.bbox.astype(int)
+            raw_bbox = getattr(face, "bbox", None)
+            if raw_bbox is None:
+                continue
+            box = raw_bbox.astype(int)
             x1 = max(0, int(box[0]))
             y1 = max(0, int(box[1]))
             x2 = min(img_w, int(box[2]))

@@ -99,6 +99,10 @@ def _safe_copy_photo(src_path: Path, dest_dir: Path) -> Path:
 
 def _encode_reference_crop_jpeg(profile: PlayerProfile) -> Optional[bytes]:
     """Encode `_reference_crop.jpg` bytes in memory for `profile`, or None if unavailable."""
+    custom_bytes = getattr(profile, "custom_reference_jpeg", None)
+    if custom_bytes:
+        return custom_bytes
+
     best = profile.best_detection
     if best is None or best.face_bbox is None:
         return None
@@ -135,6 +139,13 @@ def save_reference_crop(profile: PlayerProfile, player_dir: Path) -> Optional[Pa
     Save `_reference_crop.jpg` (the sharpest/largest face crop for `profile`)
     inside `player_dir` for easy visual identification of the player.
     """
+    custom_bytes = getattr(profile, "custom_reference_jpeg", None)
+    if custom_bytes:
+        player_dir.mkdir(parents=True, exist_ok=True)
+        crop_path = player_dir / REFERENCE_CROP_FILENAME
+        crop_path.write_bytes(custom_bytes)
+        return crop_path
+
     best = profile.best_detection
     if best is None or best.face_bbox is None:
         return None
@@ -279,6 +290,7 @@ def organize_output(
     dropbox_manager: Optional[Any] = None,
     dropbox_entry_by_path: Optional[dict[Path, Any]] = None,
     dropbox_loaded_as_thumbnails: bool = False,
+    save_crops: Optional[bool] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict[str, Any]:
     """
@@ -353,11 +365,13 @@ def organize_output(
     player_summaries: list[dict[str, Any]] = []
     matched_photos_exported: set[Path] = set()
 
+    should_save_crops = config.save_crops if save_crops is None else bool(save_crops)
+
     for prof in sorted_profiles:
         player_dir = output_dir / prof.folder_name
         player_dir.mkdir(parents=True, exist_ok=True)
 
-        if config.save_crops:
+        if should_save_crops:
             save_reference_crop(prof, player_dir)
 
         copied_files: list[str] = []
@@ -420,6 +434,7 @@ def organize_output_to_dropbox(
     file_mode: str = "copy",
     dropbox_entry_by_path: Optional[dict[Path, Any]] = None,
     shared_folder_id: Optional[str] = None,
+    save_crops: Optional[bool] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict[str, Any]:
     """
@@ -459,11 +474,13 @@ def organize_output_to_dropbox(
     reference_uploads: list[tuple[str, bytes]] = []
     player_summaries: list[dict[str, Any]] = []
 
+    should_save_crops = config.save_crops if save_crops is None else bool(save_crops)
+
     for prof in sorted_profiles:
         folder_dbx_path = f"{base_prefix}/{prof.folder_name}"
         dropbox_manager.ensure_folder(folder_dbx_path, shared_folder_id=shared_folder_id)
 
-        if config.save_crops:
+        if should_save_crops:
             crop_bytes = _encode_reference_crop_jpeg(prof)
             if crop_bytes:
                 reference_uploads.append((f"{folder_dbx_path}/{REFERENCE_CROP_FILENAME}", crop_bytes))

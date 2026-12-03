@@ -12,8 +12,10 @@ if sys.stderr is None:
 
 import importlib.util
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import subprocess
+import threading
 
 
 def _ensure_project_venv() -> None:
@@ -39,7 +41,7 @@ def _ensure_project_venv() -> None:
 _ensure_project_venv()
 
 from body_jersey_detector import BodyJerseyDetector  # noqa: E402
-from config import SortConfig, parse_args  # noqa: E402
+from config import APP_VERSION, LOG_FILE_PATH, SortConfig, parse_args  # noqa: E402
 from face_detector import FaceDetector  # noqa: E402
 from image_loader import load_image_bgr, scan_images  # noqa: E402
 from matcher import build_jersey_folders, group_players  # noqa: E402
@@ -115,12 +117,71 @@ def run_pipeline(cfg: SortConfig) -> int:
     return 0
 
 
+def _configure_logging(log_file_path: Path | None = None) -> Path:
+    """Configure console + rotating file logging and uncaught exception hooks."""
+    target_log = log_file_path or LOG_FILE_PATH
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
+    try:
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            RotatingFileHandler(
+                target_log,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+        )
+    except OSError:
+        pass
+
+    if not handlers:
+        handlers.append(logging.NullHandler())
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+
+    logger = logging.getLogger("PersonSort")
+    orig_excepthook = sys.excepthook
+
+    def _log_excepthook(exc_type, exc_value, exc_tb) -> None:
+        if not issubclass(exc_type, KeyboardInterrupt):
+            logger.error("Uncaught exception:", exc_info=(exc_type, exc_value, exc_tb))
+        orig_excepthook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _log_excepthook
+
+    if hasattr(threading, "excepthook"):
+        orig_thread_excepthook = threading.excepthook
+
+        def _log_thread_excepthook(args) -> None:
+            if not issubclass(args.exc_type, KeyboardInterrupt):
+                logger.error(
+                    "Uncaught thread exception in %s:",
+                    args.thread.name if args.thread else "unknown",
+                    exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+                )
+            orig_thread_excepthook(args)
+
+        threading.excepthook = _log_thread_excepthook
+
+    logger.info("PersonSort v%s starting (log file: %s)", APP_VERSION, target_log)
+    return target_log
+
+
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    _configure_logging()
     cfg = parse_args(argv)
     try:
         return run_pipeline(cfg)
     except Exception as exc:
+        logging.getLogger("PersonSort").exception("Fatal error:")
         print(f"\n[Error] {exc}", file=sys.stderr)
         return 1
 

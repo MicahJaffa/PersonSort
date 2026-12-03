@@ -198,6 +198,9 @@ class PlayerProfile:
     photo_similarities: dict[Path, float] = field(default_factory=dict)
     jersey_votes: dict[str, float] = field(default_factory=dict)
     best_detection: Optional[PlayerDetection] = None
+    custom_reference_jpeg: Optional[bytes] = None
+    custom_reference_face_id: Optional[str] = None
+    custom_reference_embedding: Optional[Any] = None
 
     def add_detection(self, detection: PlayerDetection) -> None:
         """Associate a detection with this player profile and update embeddings, photos, and jersey votes."""
@@ -258,6 +261,8 @@ class PlayerProfile:
         self.embeddings = [
             d.face_embedding for d in self.detections if d.face_embedding is not None
         ]
+        if self.custom_reference_embedding is not None:
+            self.embeddings.append(self.custom_reference_embedding)
 
         # Rebuild best_detection and jersey_votes from remaining detections
         self.best_detection = None
